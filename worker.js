@@ -23,6 +23,7 @@ export class Sala extends DurableObject {
       ws.send(JSON.stringify({ t: 'oi', id }));
       if (musica && this.abertos().length > 1) ws.send(JSON.stringify({ t: 'musica', m: musica }));
       this.avisar();
+      await this.relogio(true);
     }
     return new Response(null, { status: 101, webSocket: cliente });
   }
@@ -39,6 +40,7 @@ export class Sala extends DurableObject {
     if (m.t === 'musica' && m.m) {
       await this.ctx.storage.put('musica', m.m);
       this.abertos().filter(w => w !== ws).forEach(w => w.send(JSON.stringify({ t: 'musica', m: m.m })));
+      await this.relogio(false);
       return;
     }
     if (m.t === 'nome') j.nome = String(m.nome).slice(0, 12) || 'Jogador';
@@ -47,23 +49,57 @@ export class Sala extends DurableObject {
     else return;
     ws.serializeAttachment(j);
     this.avisar();
-    this.largar();
+    await this.largar();
+    if (m.t === 'pronto' && m.v) await this.relogio(false);
   }
 
-  webSocketClose(ws) { this.saiu(ws); }
-  webSocketError(ws) { this.saiu(ws); }
+  webSocketClose(ws) { return this.saiu(ws); }
+  webSocketError(ws) { return this.saiu(ws); }
 
-  saiu(ws) {
+  async saiu(ws) {
     ws.serializeAttachment(null);
     try { ws.close(1000); } catch {}
     this.avisar();
-    this.largar();
+    await this.largar();
+    if (this.abertos().length < 2) await this.parar();
   }
 
-  // Começa quando todos estão prontos, com a mesma música
-  largar() {
+  // Com 2 ou mais na sala, conta 1 minuto. Jogador novo reinicia o tempo.
+  async relogio(reiniciar) {
+    const d = this.abertos().map(w => w.deserializeAttachment());
+    if (d.length < 2 || d.some(j => j.jogando)) return;
+    if (!(await this.ctx.storage.get('musica')) && !d.some(j => j.pronto)) return;
+    let fim = await this.ctx.storage.getAlarm();
+    if (!fim || reiniciar) {
+      fim = Date.now() + 60000;
+      await this.ctx.storage.setAlarm(fim);
+    }
+    this.contagem(Math.ceil((fim - Date.now()) / 1000));
+  }
+
+  contagem(s) {
+    this.abertos().forEach(w => w.send(JSON.stringify({ t: 'relogio', s })));
+  }
+
+  async parar() {
+    await this.ctx.storage.deleteAlarm();
+    this.contagem(0);
+  }
+
+  async alarm() {
+    if (this.abertos().length >= 2) await this.comecar();
+  }
+
+  // Todos prontos com a mesma música: começa sem esperar o minuto
+  async largar() {
     const todos = this.abertos(), d = todos.map(w => w.deserializeAttachment());
     if (d.length < 2 || !d.every(j => j.pronto && j.musica === d[0].musica)) return;
+    await this.comecar();
+  }
+
+  async comecar() {
+    await this.parar();
+    const todos = this.abertos(), d = todos.map(w => w.deserializeAttachment());
     todos.forEach((w, i) => {
       w.serializeAttachment({ ...d[i], pronto: false, p: 0, fim: false, jogando: true });
       w.send(JSON.stringify({ t: 'vai' }));
