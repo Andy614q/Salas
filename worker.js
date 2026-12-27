@@ -21,7 +21,9 @@ export class Sala extends DurableObject {
       ws.close(1000, 'cheia');
     } else {
       const id = crypto.randomUUID().slice(0, 8);
-      ws.serializeAttachment({ id, nome: 'Jogador', pronto: false, musica: '', p: 0, fim: false, jogando: false });
+      ws.serializeAttachment({ id, nome: 'Jogador', pronto: false, musica: '', p: 0, c: 0, q: false, t0: Date.now(), fim: false, jogando: false });
+      const chart = await this.ctx.storage.get('chart');
+      if (chart && this.abertos().length > 1) ws.send(JSON.stringify({ t: 'chart', ...chart }));
       ws.send(JSON.stringify({ t: 'oi', id }));
       if (musica && this.abertos().length > 1) ws.send(JSON.stringify({ t: 'musica', m: musica }));
       this.avisar();
@@ -45,9 +47,15 @@ export class Sala extends DurableObject {
       await this.relogio(false);
       return;
     }
+    if (m.t === 'chart' && Array.isArray(m.notas)) {
+      const chart = { musica: String(m.musica).slice(0, 120), notas: m.notas.slice(0, 6000) };
+      await this.ctx.storage.put('chart', chart);
+      this.abertos().filter(w => w !== ws).forEach(w => w.send(JSON.stringify({ t: 'chart', ...chart })));
+      return;
+    }
     if (m.t === 'nome') j.nome = String(m.nome).slice(0, 12) || 'Jogador';
     else if (m.t === 'pronto') { j.pronto = !!m.v; j.musica = String(m.musica || '').slice(0, 120); if (j.pronto) j.jogando = false; }
-    else if (m.t === 'pts' || m.t === 'fim') { j.p = Number(m.p) || 0; if (m.t === 'fim') { j.fim = true; j.jogando = false; } }
+    else if (m.t === 'pts' || m.t === 'fim') { j.p = Number(m.p) || 0; j.c = Number(m.c) || 0; if (m.quebrou) j.q = true; if (m.t === 'fim') { j.fim = true; j.jogando = false; } }
     else return;
     ws.serializeAttachment(j);
     this.avisar();
@@ -103,7 +111,7 @@ export class Sala extends DurableObject {
     await this.parar();
     const todos = this.abertos(), d = todos.map(w => w.deserializeAttachment());
     todos.forEach((w, i) => {
-      w.serializeAttachment({ ...d[i], pronto: false, p: 0, fim: false, jogando: true });
+      w.serializeAttachment({ ...d[i], pronto: false, p: 0, c: 0, q: false, fim: false, jogando: true });
       w.send(JSON.stringify({ t: 'vai' }));
     });
     this.avisar();
@@ -111,7 +119,7 @@ export class Sala extends DurableObject {
 
   avisar() {
     const todos = this.abertos();
-    const msg = JSON.stringify({ t: 'lista', j: todos.map(w => w.deserializeAttachment()) });
+    const msg = JSON.stringify({ t: 'lista', j: todos.map(w => w.deserializeAttachment()).sort((a, b) => a.t0 - b.t0) });
     todos.forEach(w => w.send(msg));
   }
 }
