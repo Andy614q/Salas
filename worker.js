@@ -3,6 +3,8 @@ import { DurableObject } from 'cloudflare:workers';
 
 export default {
   fetch(req, env) {
+    const d = new URL(req.url).pathname.match(/^\/damas\/([A-Z0-9]{4,8})$/);
+    if (d && req.headers.get('Upgrade') === 'websocket') return env.DAMAS.get(env.DAMAS.idFromName(d[1])).fetch(req);
     const m = new URL(req.url).pathname.match(/^\/sala\/([A-Z0-9]{4,8})$/);
     if (!m || req.headers.get('Upgrade') !== 'websocket') return new Response('Salas do Mushroom Rhythm no ar.');
     return env.SALA.get(env.SALA.idFromName(m[1])).fetch(req);
@@ -111,5 +113,68 @@ export class Sala extends DurableObject {
     const todos = this.abertos();
     const msg = JSON.stringify({ t: 'lista', j: todos.map(w => w.deserializeAttachment()) });
     todos.forEach(w => w.send(msg));
+  }
+}
+
+// Sala de damas: 2 jogadores, guarda os lances da partida
+export class Damas extends DurableObject {
+  async fetch() {
+    const [cliente, ws] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(ws);
+    const lados = this.abertos().map(w => w.deserializeAttachment().lado);
+    if (lados.length >= 2) {
+      ws.send(JSON.stringify({ t: 'cheia' }));
+      ws.close(1000);
+    } else {
+      const lado = lados.includes(1) ? -1 : 1;
+      ws.serializeAttachment({ lado });
+      ws.send(JSON.stringify({ t: 'oi', lado, lances: (await this.ctx.storage.get('lances')) || [] }));
+      this.gente();
+      if (this.abertos().length === 2 && !(await this.ctx.storage.get('lances'))) this.sortear();
+    }
+    return new Response(null, { status: 101, webSocket: cliente });
+  }
+
+  abertos() {
+    return this.ctx.getWebSockets().filter(w => w.readyState === 1 && w.deserializeAttachment());
+  }
+
+  // Sorteia quem fica com as brancas (quem começa)
+  sortear() {
+    const primeiro = Math.random() < 0.5 ? 0 : 1;
+    this.abertos().forEach((w, i) => {
+      const lado = i === primeiro ? 1 : -1;
+      w.serializeAttachment({ lado });
+      w.send(JSON.stringify({ t: 'oi', lado, lances: [], sorteio: true }));
+    });
+  }
+
+  gente() {
+    const todos = this.abertos();
+    todos.forEach(w => w.send(JSON.stringify({ t: 'gente', n: todos.length })));
+  }
+
+  async webSocketMessage(ws, texto) {
+    let m;
+    try { m = JSON.parse(texto); } catch { return; }
+    const eu = ws.deserializeAttachment();
+    if (!eu) return;
+    if (m.t === 'novo') {
+      await this.ctx.storage.delete('lances');
+      this.sortear();
+    } else if (m.t === 'lance') {
+      const lances = (await this.ctx.storage.get('lances')) || [];
+      if (m.n !== lances.length || eu.lado !== (m.n % 2 ? -1 : 1)) return;
+      lances.push(m.l);
+      await this.ctx.storage.put('lances', lances);
+      this.abertos().filter(w => w !== ws).forEach(w => w.send(JSON.stringify({ t: 'lance', l: m.l })));
+    }
+  }
+
+  async webSocketClose(ws) {
+    ws.serializeAttachment(null);
+    try { ws.close(1000); } catch {}
+    this.gente();
+    if (!this.abertos().length) await this.ctx.storage.delete('lances');
   }
 }
